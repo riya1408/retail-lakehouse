@@ -6,8 +6,7 @@ Every task is idempotent, so retries, reruns and backfills are safe.
 
   check_raw_file -> bronze (DuckDB) -> upload_to_databricks -> silver_replace_where -> scd2_merge -> dbt_build
 
-Live:   check_raw_file, bronze, upload_to_databricks, silver_replace_where
-Next:   scd2_merge, dbt_build (still placeholders)
+All six tasks are live. dbt's tests (incl. the SCD2 rules) run last and act as the gate.
 
 Databricks credentials come from environment variables set when the container starts
 (DATABRICKS_HOST, DATABRICKS_TOKEN, DATABRICKS_HTTP_PATH). Nothing secret is in this file.
@@ -19,13 +18,16 @@ from datetime import datetime, timedelta
 
 from airflow.exceptions import AirflowFailException
 from airflow.providers.standard.operators.bash import BashOperator
-from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.sdk import dag, task
+
+from scd2_sql import merge_sql, staged_view_sql
 
 PROJECT = os.environ.get("RETAIL_PROJECT_DIR", "/opt/project")    # the repo, mounted into the container
 MONTH_FILE = "{{ data_interval_start.strftime('%Y-%b') }}.csv"   # e.g. 2019-Oct.csv
 VOLUME_EVENTS = "/Volumes/workspace/retail/landing/bronze/events"
 SILVER = "workspace.retail.silver_events"
+DIM = "workspace.retail.dim_product_price"
+DBT_VENV = "/tmp/dbt-venv"   # dbt gets its own environment so its packages can't clash with Airflow's
 
 
 def month_range(day):
@@ -129,11 +131,39 @@ def retail_monthly_load():
         if n == 0 or null_ts > 0:
             raise AirflowFailException(f"Silver quality gate failed: rows={n}, null_ts={null_ts}")
 
-    # Still placeholders: next session.
-    scd2 = EmptyOperator(task_id="scd2_merge")
-    dbt_build = EmptyOperator(task_id="dbt_build")
+    @task
+    def scd2_merge(data_interval_start=None):
+        """Merge this month's price changes into the SCD2 dimension (staged-updates MERGE).
+        Guard: if the dimension already has versions starting in or after this month, the month
+        is already merged (or a later one is), so skip instead of creating duplicate versions."""
+        start, end = month_range(data_interval_start)
+        with warehouse_connection() as conn, conn.cursor() as cur:
+            cur.execute(f"SELECT count(*) FROM {DIM} WHERE valid_from >= '{start}'")
+            already = cur.fetchone()[0]
+            if already > 0:
+                print(f"SCD2: {already:,} versions already start on/after {start} - skipping (rerun-safe)")
+                return
+            cur.execute(staged_view_sql(DIM, SILVER, start, end))
+            cur.execute("SELECT count_if(merge_key IS NOT NULL), count_if(merge_key IS NULL) FROM staged")
+            closes, inserts = cur.fetchone()
+            print(f"SCD2 staged: {closes:,} versions to close, {inserts:,} to insert")
+            cur.execute(merge_sql(DIM))
+            print(f"SCD2 MERGE result: {cur.fetchall()}")
 
-    check_raw_file() >> bronze >> upload_to_databricks() >> silver_replace_where() >> scd2 >> dbt_build
+    dbt_build = BashOperator(
+        task_id="dbt_build",
+        bash_command=(
+            "set -e; "
+            f"if [ ! -x {DBT_VENV}/bin/dbt ]; then python -m venv {DBT_VENV} "
+            f"&& {DBT_VENV}/bin/pip install -q dbt-databricks; fi; "
+            f"{DBT_VENV}/bin/dbt build --project-dir dbt --profiles-dir dbt/airflow_profile --target airflow"
+        ),
+        cwd=PROJECT,
+        retries=1,                     # a failing dbt test won't fix itself; one retry covers network blips
+    )
+
+    (check_raw_file() >> bronze >> upload_to_databricks() >> silver_replace_where()
+     >> scd2_merge() >> dbt_build)
 
 
 retail_monthly_load()

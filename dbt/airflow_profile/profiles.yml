@@ -1,0 +1,13 @@
+# dbt connection used by Airflow (unattended, so token auth instead of the browser login).
+# No secrets here: every value is read from the container's environment variables.
+retail_lakehouse:
+  target: airflow
+  outputs:
+    airflow:
+      type: databricks
+      host: "{{ env_var('DATABRICKS_HOST') | replace('https://', '') }}"
+      http_path: "{{ env_var('DATABRICKS_HTTP_PATH') }}"
+      token: "{{ env_var('DATABRICKS_TOKEN') }}"
+      catalog: workspace
+      schema: retail_dbt
+      threads: 4
