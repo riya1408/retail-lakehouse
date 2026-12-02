@@ -1,0 +1,56 @@
+# Runs on every push and pull request. Three independent checks, run in parallel:
+#   1. pytest     - the 14 unit tests for the cleaning and SCD2 rules (local Spark)
+#   2. dbt        - the dbt project parses (models, refs, tests, YAML all valid)
+#   3. airflow    - the DAG imports without errors and has all 6 tasks
+# No real Databricks credentials are used: nothing here touches the warehouse.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-java@v4          # Spark runs on Java
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  dbt:
+    runs-on: ubuntu-latest
+    env:                                     # dummy values: dbt parse only reads the profile, never connects
+      DATABRICKS_HOST: https://example.cloud.databricks.com
+      DATABRICKS_HTTP_PATH: /sql/1.0/warehouses/ci-dummy
+      DATABRICKS_TOKEN: ci-dummy-token
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install dbt-databricks
+      - run: dbt parse --project-dir dbt --profiles-dir dbt/airflow_profile --target airflow
+
+  airflow:
+    runs-on: ubuntu-latest
+    env:
+      AIRFLOW_HOME: ${{ github.workspace }}/.airflow_ci
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: >
+          pip install "apache-airflow==3.1.8"
+          --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.1.8/constraints-3.12.txt"
+      - run: airflow db migrate              # a throwaway local metadata DB (SQLite)
+      - run: python airflow/tests/check_dag_imports.py
