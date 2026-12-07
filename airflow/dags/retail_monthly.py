@@ -119,17 +119,28 @@ def retail_monthly_load():
             )
         """
         check_sql = f"""
-            SELECT count(*) AS n, count_if(event_ts IS NULL) AS null_ts
+            SELECT count(*)                  AS n,
+                   count_if(event_ts IS NULL) AS null_ts,
+                   count(DISTINCT event_date) AS days
             FROM {SILVER} WHERE event_date BETWEEN '{start}' AND '{end}'
         """
         with warehouse_connection() as conn, conn.cursor() as cur:
             cur.execute("SET TIME ZONE 'UTC'")
             cur.execute(load_sql)
             cur.execute(check_sql)
-            n, null_ts = cur.fetchone()
-        print(f"Silver rows for {start}..{end}: {n:,}   null timestamps: {null_ts}")
-        if n == 0 or null_ts > 0:
-            raise AirflowFailException(f"Silver quality gate failed: rows={n}, null_ts={null_ts}")
+            n, null_ts, days = cur.fetchone()
+        expected_days = int(end[-2:])                  # last day of the month = number of days
+        print(f"Silver rows for {start}..{end}: {n:,}   null timestamps: {null_ts}   "
+              f"days present: {days}/{expected_days}")
+        problems = []
+        if n == 0:
+            problems.append("no rows")
+        if null_ts > 0:
+            problems.append(f"{null_ts} null timestamps")
+        if days != expected_days:                      # completeness: every day of the month must be there
+            problems.append(f"only {days} of {expected_days} days present")
+        if problems:
+            raise AirflowFailException("Silver quality gate failed: " + "; ".join(problems))
 
     @task
     def scd2_merge(data_interval_start=None):
