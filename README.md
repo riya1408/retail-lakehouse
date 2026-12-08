@@ -1,14 +1,18 @@
 # Retail Clickstream Lakehouse
 
+![CI](https://github.com/riya1408/retail-lakehouse/actions/workflows/ci.yml/badge.svg)
+
 A medallion lakehouse on **Databricks (PySpark + Delta Lake)** built on **110 million real e-commerce events**,
-with an **SCD Type 2 price history** loaded incrementally via **Delta MERGE**, and an analysis of one business
-question:
+with an **SCD Type 2 price history** loaded incrementally via **Delta MERGE**, a **dbt** gold layer, an **Airflow**
+DAG that loads one month per run, **data-quality gates**, and **CI on every push**. It answers one business question:
 
 > **Did price changes change what customers bought?**
 
 **Short answer:** yes, strongly. Measured against a control group of unchanged products, a 10%+ price drop lifted
 daily purchases **1.43x** in October and about **2x** on Black Friday. A metric that looked at conversion alone
 suggested the opposite, which is part of the story below.
+
+![Dashboard](docs/dashboard.png)
 
 ---
 
@@ -17,18 +21,23 @@ suggested the opposite, which is part of the story below.
 ```mermaid
 flowchart LR
     A["Kaggle CSVs<br/>Oct + Nov 2019<br/>(5.7 GB + 9 GB)"] -->|"to_bronze.py<br/>DuckDB, row-count gate"| B["Bronze<br/>Parquet by day<br/>(Unity Catalog volume)"]
-    B -->|"PySpark: 5 cleaning rules<br/>replaceWhere per month"| C["Silver<br/>silver_events<br/>Delta, liquid clustered"]
+    B -->|"clean_events(): 5 rules<br/>replaceWhere per month<br/>completeness gate"| C["Silver<br/>silver_events<br/>Delta, liquid clustered"]
     C -->|"daily price, 1% threshold<br/>MERGE (staged updates)"| D["SCD2<br/>dim_product_price"]
-    C --> E["Gold<br/>price-effect tables"]
+    C -->|"dbt models + tests"| E["Gold<br/>daily metrics, purchases,<br/>category growth, price effect"]
     D -->|"point-in-time join"| E
+    F["Airflow DAG<br/>one run = one month"] -.->|orchestrates| B
+    F -.-> C
+    F -.-> D
+    F -.-> E
 ```
 
 | Layer | Table / location | What it holds |
 |---|---|---|
-| **Bronze** | `/Volumes/workspace/retail/landing/bronze/events/event_date=…` | Raw events exactly as received, as Parquet partitioned by day, plus `_source_file` and `_ingested_at` |
+| **Bronze** | `/Volumes/workspace/retail/landing/bronze/events/event_date=...` | Raw events exactly as received, as Parquet partitioned by day, plus `_source_file` and `_ingested_at` |
 | **Silver** | `workspace.retail.silver_events` | Deduplicated, typed and cleaned events (Delta, liquid clustering on `event_date`) |
 | **SCD2** | `workspace.retail.dim_product_price` | One row per product price version: `valid_from`, `valid_to`, `is_current`, surrogate `price_key` |
-| **Gold** | `gold_product_version_stats`, `gold_price_changes`, `gold_product_daily`, `gold_price_effect_did` | Business-ready tables for the price-effect analysis |
+| **Gold (dbt)** | `workspace.retail_dbt.gold_daily_metrics`, `fct_purchases`, `gold_category_monthly` | Daily traffic and conversion, purchases with the price valid that day, Oct vs Nov per category |
+| **Gold (notebooks)** | `gold_price_changes`, `gold_product_daily`, `gold_price_effect_did` | The difference-in-differences price-effect analysis |
 
 ---
 
@@ -46,6 +55,9 @@ flowchart LR
 | SCD2 checks | 1 current row per product, unique keys, no gaps or overlaps: **0 violations** |
 | Point-in-time join | **All 1,659,703 purchases** (Oct + Nov) match exactly one price version (no fan-out, no gaps) |
 | Idempotency | Rerunning the November load leaves silver at exactly 67,401,460 rows; October untouched |
+| Two implementations agree | The SCD2 MERGE written in PySpark (notebook) and in SQL (Airflow) produce the same 51,087 / 168,330 |
+| dbt | 3 gold models, **14 data tests**: 12 must pass, 2 plausibility tests warn on the Nov 15-17 incident |
+| CI | pytest, `dbt parse` and an Airflow DAG import check run on every push (GitHub Actions) |
 
 ### Analysis
 
@@ -70,7 +82,8 @@ same category over the same days:
 | Rose | 1.11 |
 
 Discounted products were 14% of the products selling that week but drove about **65% of Black Friday's extra
-purchases**.
+purchases**. In total volume, though, Black Friday was only a small bump (see the dashboard): its effect was on
+*which* products sold, not on overall traffic.
 
 ---
 
@@ -83,11 +96,34 @@ purchases**.
   changed price 11 times in November), so "sale on, sale off" is a large part of the pricing behaviour.
 - **Testing a hypothesis, and dropping it.** I suspected the biggest drops (up to 97%) were glitches. They turned
   out to be rare (27 of 21,810), unique and persistent rather than quick reversals, so they were kept as real data.
-- **A tracking outage that passed every check.** Nov 15 has **5.7M views and 0 purchases**, and Nov 17 shows about
-  7x normal purchases. Row counts, deduplication, schema and SCD2 checks all passed. The data was *correct* but
-  not *plausible*, so volume/anomaly checks are next on the roadmap. The Black Friday baseline avoids Nov 14-17.
+- **A tracking outage that passed every structural check.** Nov 15 has **5.7M views and 0 purchases**, and the
+  next days show about **7x normal purchases**. Row counts, deduplication, schema and SCD2 checks all passed: the
+  data was *correct* but not *plausible*. Two plausibility tests now flag it (below). The data alone cannot tell
+  whether Nov 16-17 was a real sale or Nov 15's purchases logged late; checking event time against arrival time
+  would settle it. The Black Friday baseline avoids Nov 14-17.
 - **Profiling drove the cleaning rules:** 31.8% of events have no category and 14.4% no brand. Those rows are kept
   as `"unknown"` rather than dropped; dropping them would have removed 26% of all purchases.
+
+---
+
+## Data quality
+
+| Check | Where | On failure |
+|---|---|---|
+| Row count in = out, raw to bronze | `to_bronze.py` | Fails the load |
+| Rows exist, no null timestamps, **every day of the month present** | Airflow silver task | Fails the run |
+| SCD2 rules: one current row per product, no gaps or overlaps | dbt tests (and `scd2_violations()`) | Fails |
+| Every purchase finds a price version (point-in-time join) | dbt `relationships` test | Fails |
+| **Plausibility:** a day with 100K+ views must have purchases | dbt test, `severity: warn` | Warns (flagged Nov 15) |
+| **Anomaly ceiling:** daily views above 3x the median day | dbt test, `severity: warn` | Warns (flagged Nov 15-17 at 3.9-4.1x) |
+
+- The anomaly test compares against the **median** day, not the average, because the spikes it looks for would
+  pull an average up and hide themselves.
+- The plausibility tests only **warn**: an odd day can be a real event or bad data, so a person decides; they
+  should not block a load.
+- **One source of truth for the rules.** The notebooks import `clean_events()`, `daily_prices()`,
+  `build_price_scd2()` and `scd2_violations()` from the tested `transforms.py` instead of repeating the logic.
+  Before switching, a two-way `exceptAll` on a full day (1,540,670 rows) found **0 differences**.
 
 ---
 
@@ -102,11 +138,15 @@ purchases**.
   match, so the new version is inserted). Unchanged products are not sent at all.
 - **Liquid clustering instead of date partitioning** for silver: about 110M rows is too small to justify folder
   partitions, while clustering still lets date filters skip data.
+- **Airflow owns one month per run:** the run's logical date decides the month, `max_active_runs=1` keeps SCD2
+  in date order, and backfills reprocess months safely because every task is idempotent.
 - **Rules in a tested module:** cleaning and SCD2 logic live in `src/retail_lakehouse/transforms.py` with
   14 pytest unit tests. Breaking the code on purpose (swapping `lag` for `lead`) still passed the first 13 tests,
   which exposed a gap; test 14 now catches it.
 - **Portable tests:** test DataFrames are built through Arrow, so no PySpark Python workers are needed (they crashed
   on a Windows laptop), and timestamps are formatted inside Spark so results don't depend on the machine's timezone.
+- **CI without secrets:** GitHub Actions runs pytest on local Spark, `dbt parse` with dummy credentials, and an
+  Airflow `DagBag` import check on a throwaway SQLite database. Nothing in CI touches the warehouse.
 
 ---
 
@@ -122,21 +162,40 @@ python -m venv .venv
 
 **Databricks (Free Edition works)**
 1. Create the schema and volume: `CREATE SCHEMA workspace.retail; CREATE VOLUME workspace.retail.landing;`
-2. Upload bronze with the Databricks CLI:
+2. Add this repo as a **Git folder** (Workspace > Create > Git folder), so the notebooks can import `src/`.
+3. Upload bronze with the Databricks CLI:
    `databricks fs cp -r data/bronze/events dbfs:/Volumes/workspace/retail/landing/bronze/events`
-3. Run the notebooks in order:
+4. Run the notebooks in order:
 
 | Notebook | Does |
 |---|---|
 | `01_profile_bronze` | Profiling: event mix, nulls, duplicates, price changes |
-| `02_silver_events` | Silver build (October), liquid clustering, checks |
-| `03_dim_product_price` | SCD2 price dimension, invariants, point-in-time join |
+| `02_silver_events` | Silver build with `clean_events()`, liquid clustering, checks |
+| `03_dim_product_price` | SCD2 price dimension for October (`daily_prices()`, `build_price_scd2()`), invariants, point-in-time join |
 | `04_gold_price_effect` | First (conversion-based) analysis |
 | `05_price_outliers` | Glitch-or-real investigation of the biggest drops |
 | `06_gold_did` | Difference-in-differences with a control group |
 | `07_silver_incremental` | November into silver with `replaceWhere`, idempotency test |
 | `08_scd2_merge_november` | November SCD2 MERGE (staged updates), checks |
 | `09_black_friday` | Daily trend, Black Friday discount lift, tracking outage |
+
+**dbt** (gold layer and tests)
+```bash
+cd dbt
+dbt build            # 3 models + 14 data tests on the SQL warehouse
+dbt docs generate    # lineage graph: docs/dbt_lineage.png
+```
+
+**Airflow** (Docker, Airflow 3.1)
+```bash
+docker run -d --name airflow -p 8080:8080 \
+  -v "$PWD/airflow/dags:/opt/airflow/dags" -v "$PWD:/opt/project" \
+  -e _PIP_ADDITIONAL_REQUIREMENTS="duckdb databricks-sdk databricks-sql-connector" \
+  -e DATABRICKS_HOST=... -e DATABRICKS_HTTP_PATH=... -e DATABRICKS_TOKEN=... \
+  apache/airflow:3.1.8 standalone
+airflow backfill create --dag-id retail_monthly_load --from-date 2019-10-01 --to-date 2019-11-30 --max-active-runs 1
+```
+The token is passed as an environment variable when the container starts; it is never stored in the repo.
 
 ---
 
@@ -151,6 +210,13 @@ retail-lakehouse/
 │   ├── conftest.py                  # local Spark session (UTC, Arrow)
 │   └── test_transforms.py           # 14 unit tests
 ├── notebooks/                       # Databricks notebooks 01-09 (source format, no outputs)
+├── dbt/                             # gold models, schema tests, custom tests (SCD2, plausibility, anomaly)
+├── airflow/
+│   ├── dags/retail_monthly.py       # bronze -> upload -> silver -> SCD2 MERGE -> dbt build
+│   ├── dags/scd2_sql.py             # the SCD2 MERGE in SQL
+│   └── tests/check_dag_imports.py   # CI: DAG imports and has all 6 tasks
+├── .github/workflows/ci.yml         # pytest, dbt parse, Airflow import check
+├── docs/                            # dashboard and dbt lineage images
 ├── requirements-dev.txt
 └── pytest.ini
 ```
@@ -159,11 +225,13 @@ retail-lakehouse/
 
 ## Roadmap
 
-- [ ] Gold layer rebuilt as **dbt** models with dbt tests (unique, not null, no-overlap)
-- [ ] **Airflow** DAG: bronze, upload, Databricks job, dbt, with monthly backfills
-- [ ] **Databricks Asset Bundles** + GitHub Actions CI running pytest and dbt tests on every push
-- [ ] **Data-quality gates**, including volume/anomaly checks that would have caught the Nov 15 outage
-- [ ] Notebooks import the tested `transforms.py` instead of repeating the rules
+- [x] Gold layer as **dbt** models with dbt tests (unique, not null, relationships, SCD2 rules)
+- [x] **Airflow** DAG: bronze, upload, silver, SCD2 MERGE, dbt, with monthly backfills
+- [x] **GitHub Actions CI** running pytest, dbt parse and a DAG import check on every push
+- [x] **Data-quality gates**: completeness, plausibility and an anomaly ceiling that flag the Nov 15-17 incident
+- [x] Notebooks import the tested `transforms.py` instead of repeating the rules
+- [ ] Move the incremental SCD2 logic (notebook 08) into `transforms.py` with its own unit tests
+- [ ] Check event time against arrival time to tell a real Nov 16-17 sale from late-logged events
 
 ---
 
